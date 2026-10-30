@@ -1,0 +1,503 @@
+#!/usr/bin/env node
+// repo_triage — mechanical red flags for any GitHub repo, read BEFORE you install or copy from it.
+//
+// Principle: the script never issues a verdict and never guesses intent. It measures checkable
+// facts (dates, ratios, link hosts, licence ids) and prints each flag next to the number that
+// produced it. A flag without a number is confident nonsense. The verdict stays with you.
+//
+// Safety — what the script never does:
+//   · never downloads a release asset (zip/exe/…)   · never contacts any host except api.github.com
+//   · never runs anything from the repo. README links are parsed as text and counted by host only.
+//
+// Usage:
+//   node repo_triage.mjs <url|owner/repo|github.com/user> [...]
+//   node repo_triage.mjs --topic <topic-name>
+//   node repo_triage.mjs --selftest            (offline, checks the detectors)
+//   add --json for machine-readable output.
+//
+// Rate limit: unauthenticated = 60 requests/hour (about 6–9 repos). If GITHUB_TOKEN is set it is
+// used to raise the limit — fully optional, the script works without it.
+//
+// Requires Node 18+ (global fetch).
+
+const API = "https://api.github.com";
+const argv = process.argv.slice(2);
+const asJson = argv.includes("--json");
+const args = argv.filter((a) => a !== "--json");
+
+const headers = {
+  Accept: "application/vnd.github+json",
+  "User-Agent": "repo-vetting-triage",
+  ...(process.env.GITHUB_TOKEN ? { Authorization: `Bearer ${process.env.GITHUB_TOKEN}` } : {}),
+};
+
+const DAY = 86_400_000;
+const daysSince = (iso) => Math.round((Date.now() - new Date(iso).getTime()) / DAY);
+const daysBetween = (a, b) => Math.round(Math.abs(new Date(a) - new Date(b)) / DAY);
+
+async function gh(path, raw = false) {
+  const res = await fetch(`${API}${path}`, {
+    headers: raw ? { ...headers, Accept: "application/vnd.github.raw" } : headers,
+  });
+  if (res.status === 403 || res.status === 429) {
+    const reset = res.headers.get("x-ratelimit-reset");
+    throw new Error(
+      `GitHub rate limit hit (${res.status})` +
+        (reset ? ` — resets at ${new Date(reset * 1000).toLocaleTimeString()}` : "") +
+        " — set GITHUB_TOKEN to raise it"
+    );
+  }
+  if (res.status === 404) return null;
+  if (!res.ok) throw new Error(`GitHub ${res.status} on ${path}`);
+  return raw ? res.text() : res.json();
+}
+
+// Item count via the Link header (cheaper than fetching the whole list)
+async function countVia(path) {
+  const res = await fetch(`${API}${path}${path.includes("?") ? "&" : "?"}per_page=1`, { headers });
+  if (!res.ok) return null;
+  const link = res.headers.get("link");
+  if (link) {
+    const m = link.match(/[?&]page=(\d+)>; rel="last"/);
+    if (m) return Number(m[1]);
+  }
+  const body = await res.json().catch(() => []);
+  return Array.isArray(body) ? body.length : null;
+}
+
+const parseRef = (s) => {
+  const m = String(s).match(/github\.com\/([^/\s]+)\/([^/\s?#]+)/i) || String(s).match(/^([^/\s:]+)\/([^/\s]+)$/);
+  return m ? `${m[1]}/${m[2].replace(/\.git$/, "")}` : null;
+};
+
+// Bait phrases — taken from repos that were actually rejected, not guessed
+const BAIT = [
+  [/free\s+(?:alternative\s+to\s+)?(?:chatgpt|claude|copilot|cursor|midjourney)/i, "promises a free version of a paid service"],
+  [/free\s+api\s*key|free[- ]apis?\b/i, "\"free API keys\""],
+  // Only next to a paid AI service: a plain "reverse proxy" is normal networking (nginx in front of a server).
+  [/reverse\s+prox(?:y|ies)[^.\n]{0,60}(?:openai|chatgpt|gpt-?[45]|claude|anthropic|copilot|gemini|midjourney)|(?:openai|chatgpt|gpt-?[45]|claude|anthropic|copilot|gemini|midjourney)[^.\n]{0,60}reverse\s+prox(?:y|ies)/i, "\"reverse proxy\" for a paid AI service"],
+  [/\b(?:crack(?:ed)?|keygen|activat(?:or|ion\s+key)|licen[cs]e\s+key\s+free|nulled|pre[- ]activated)\b/i, "crack / activation language"],
+  // [ \t] not \s: \s crossed a line break and matched "pass:" followed by a ```python fence.
+  // (?<![a-z]) keeps "bypass:" and "compass=" out.
+  [/(?<![a-z])pass(?:word)?[ \t]*[:=][ \t]*[^\s`]+|archive\s+password|winrar\s+password/i, "password-protected archive — dodges scanners"],
+  [/disable\s+(?:your\s+)?(?:antivirus|windows\s+defender|smartscreen)/i, "asks you to disable protection"],
+];
+
+// Licence terms that turn "open source" into "pay for business use"
+const COMMERCIAL = /(?:commercial|enterprise|company)\s+licen[cs]e|licen[cs]e\s+for\s+commercial\s+use|for\s+commercial\s+use[^.\n]{0,80}(?:contact|purchase|buy|paid|subscription)/i;
+
+// Env vars that name an API key in the README — a thin client for a paid service usually has one
+const API_KEY_VAR = /\b[A-Z][A-Z0-9]*(?:_[A-Z0-9]+)*_(?:API_KEY|APIKEY|TOKEN|SECRET_KEY)\b/g;
+
+// "download" singular = a call to action. "downloads" plural = a stats badge (npm downloads) — excluded.
+// \b does not work: spam badges write `Download_App_Name`, and `_` is a word character, so there is
+// no boundary after "download". The boundary here is "not a Latin letter".
+const DL_WORDS = /(?<![a-z])download(?![a-z])|installer|(?<![a-z])setup(?![a-z])|get\s+it\s+now|تنزيل|تحميل/i;
+// Known infrastructure: badges, package registries, stats, CI, model hosts — not suspicious targets
+const INFRA = /(^|\.)(?:npmjs\.(?:com|org)|npmcharts\.com|bundlephobia\.com|packagephobia\.com|jsdelivr\.net|unpkg\.com|pypi\.org|files\.pythonhosted\.org|download\.pytorch\.org|anaconda\.org|crates\.io|huggingface\.co|modelscope\.cn|ffmpeg\.org|hub\.docker\.com|youtube\.com|youtu\.be|codecov\.io|coveralls\.io|circleci\.com|travis-ci\.(?:org|com)|sonarcloud\.io|snyk\.io|gitpod\.io|codespaces\.new)$/;
+const GITHUB = /(^|\.)github\.com$|githubusercontent\.com$/;
+const BADGE = /(^|\.)shields\.io$|(^|\.)badgen\.net$|(^|\.)forthebadge\.com$|(^|\.)icons8\.com$/;
+
+const hostOf = (u) => { try { return new URL(u).host.toLowerCase(); } catch { return null; } };
+
+// Off-GitHub download targets in the README.
+// The scope is the link's own anchor text, not the line it sits on. Taking every link on a line
+// that mentions "download" flagged 6 of 10 legitimate repos (a docs link next to "download the
+// release", a donate badge next to a #download link). The download word must be inside what you click.
+// VirusTotal is excluded here — it is a "clean scan" claim, not a target; it has its own flag.
+export const offsiteDownloadHosts = (readme) => [...new Set(offsiteDownloadLinks(readme).map(hostOf))];
+
+export function offsiteDownloadLinks(readme) {
+  const pairs = [];
+  // Markdown [text](url), including one level of nested image [![alt](img)](url)
+  for (const m of readme.matchAll(/\[((?:[^[\]]|\[[^\]]*\])*)\]\(\s*(https?:\/\/[^)\s]+)/g))
+    pairs.push([m[1], m[2]]);
+  // HTML <a href="url"> … </a>
+  for (const m of readme.matchAll(/<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi))
+    pairs.push([m[2], m[1]]);
+
+  return [...new Set(
+    pairs
+      // The checked text includes the image alt and URL, because spam badges carry the label
+      // inside the badge URL itself (`shields.io/badge/Download_App_1.1-Blue`).
+      .filter(([anchor]) => DL_WORDS.test(anchor))
+      .map(([, url]) => url.replace(/[/#]+$/, ""))
+      .filter((u) => { const h = hostOf(u); return h && !GITHUB.test(h) && !BADGE.test(h) && !INFRA.test(h) && !/(^|\.)virustotal\.com$/.test(h); })
+  )];
+}
+
+// Cross-account campaign: several cracked-software repos under different fresh accounts, each README
+// reworded so a README fingerprint misses them. The one constant is the download link itself — a
+// gang can change text and accounts cheaply, but not where the payload lives. Batch mode only
+// (--topic or several repos). Only accounts younger than CAMPAIGN_FRESH_DAYS count, because
+// legitimate old accounts often share a vendor's official download page.
+// items: [{ ref, owner, ownerAgeDays, urls }] ⇒ Map(ref → { url, owners[] })
+export const CAMPAIGN_MIN_OWNERS = 3, CAMPAIGN_FRESH_DAYS = 150;
+export function crossOwnerCampaigns(items, minOwners = CAMPAIGN_MIN_OWNERS, freshDays = CAMPAIGN_FRESH_DAYS) {
+  const byUrl = new Map();
+  for (const it of items) {
+    if (it.ownerAgeDays == null || it.ownerAgeDays >= freshDays) continue;
+    for (const u of it.urls || []) byUrl.set(u, [...(byUrl.get(u) || []), it]);
+  }
+  const hits = new Map();
+  for (const [url, group] of byUrl) {
+    const owners = [...new Set(group.map((g) => g.owner.toLowerCase()))];
+    if (owners.length < minOwners) continue;
+    for (const g of group) if (!hits.has(g.ref) || hits.get(g.ref).owners.length < owners.length) hits.set(g.ref, { url, owners });
+  }
+  return hits;
+}
+
+// Creation burst: one account created a dozen repos with the same README and keyword-stuffed names
+// within minutes. Each copy looks normal alone; the pattern only shows at account level. Both
+// conditions are required: time alone also catches a real org that migrated its repos at once,
+// but those repos have different content.
+// repos: [{ name, created_at, sig | sigs }] — sig = README or description fingerprint; null = no evidence.
+export const BURST_WINDOW_MIN = 10, BURST_MIN = 5;
+export function creationBurst(repos, windowMin = BURST_WINDOW_MIN, min = BURST_MIN) {
+  const bySig = new Map();
+  for (const r of repos) for (const sg of r.sigs || [r.sig]) if (sg) bySig.set(sg, [...(bySig.get(sg) || []), r]);
+  let best = null;
+  for (const group of bySig.values()) {
+    const g = [...group].sort((a, b) => new Date(a.created_at) - new Date(b.created_at));
+    for (let i = 0, j = 0; j < g.length; j++) {
+      while (new Date(g[j].created_at) - new Date(g[i].created_at) > windowMin * 60_000) i++;
+      const n = j - i + 1;
+      if (n >= min && (!best || n > best.count))
+        best = { count: n, names: g.slice(i, j + 1).map((r) => r.name),
+          spanMin: Math.round((new Date(g[j].created_at) - new Date(g[i].created_at)) / 60_000) };
+    }
+  }
+  return best;
+}
+
+// Template copies are not byte-identical: each README carries its own repo name, so a raw hash
+// missed the very case this flag was built for. Normalise: repo name ⇒ {repo}.
+export function readmeSig(readme, repoName) {
+  if (!readme) return null;
+  const esc = repoName.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+  const norm = readme.replace(new RegExp(esc, "gi"), "{repo}").replace(/\s+/g, " ").trim();
+  let h = 0; for (let i = 0; i < norm.length; i++) h = (h * 31 + norm.charCodeAt(i)) | 0;
+  return `readme:${norm.length}:${h}`;
+}
+
+// Only repos with ≥ min-1 neighbours in the time window — README is fetched for these alone,
+// so a normal account costs one extra request.
+export function burstCandidates(repos, windowMin = BURST_WINDOW_MIN, min = BURST_MIN) {
+  const t = repos.map((r) => new Date(r.created_at).getTime());
+  return repos.filter((_, i) => t.filter((x) => Math.abs(x - t[i]) <= windowMin * 60_000).length >= min);
+}
+
+async function ownerBurst(login) {
+  const repos = (await gh(`/users/${login}/repos?per_page=100&sort=created`)) || [];
+  const cands = burstCandidates(repos);
+  // 1) Description — free (already in the list) and usually enough.
+  const byDesc = creationBurst(cands.map((r) => ({ name: r.name, created_at: r.created_at, sig: r.description ? `desc:${r.description}` : null })));
+  if (byDesc) return { total: repos.length, burst: byDesc };
+  // 2) Normalised README — time-window candidates only, capped at 8 requests (60/hour without a token)
+  const withSig = [];
+  for (const r of cands.slice(0, 8)) {
+    const rd = await gh(`/repos/${r.full_name}/readme`, true).catch(() => null);
+    withSig.push({ name: r.name, created_at: r.created_at, sig: readmeSig(rd, r.name) });
+  }
+  return { total: repos.length, burst: creationBurst(withSig) };
+}
+
+const scored = (flags) => {
+  const score = flags.reduce((s, f) => s + f.w, 0);
+  return { score, level: score >= 7 ? "🔴" : score >= 3 ? "🟡" : "🟢" };
+};
+
+async function triage(ref) {
+  const repo = await gh(`/repos/${ref}`);
+  if (!repo) return { ref, error: "not found or private (404)" };
+
+  const owner = await gh(`/users/${repo.owner.login}`);
+  const releases = (await gh(`/repos/${ref}/releases?per_page=10`)) || [];
+  const readme = (await gh(`/repos/${ref}/readme`, true).catch(() => null)) || "";
+  const contributors = await countVia(`/repos/${ref}/contributors`);
+  const commits = await countVia(`/repos/${ref}/commits`);
+
+  const repoAge = daysSince(repo.created_at);
+  const ownerAge = owner ? daysSince(owner.created_at) : null;
+  const topics = repo.topics || [];
+  // De-duplicate: 10 releases × the same file names would flood the report
+  const assets = [...new Set(releases.flatMap((r) => (r.assets || []).map((a) => a.name)))];
+  const brief = (arr, n = 6) => arr.slice(0, n).join(", ") + (arr.length > n ? ` …+${arr.length - n}` : "");
+
+  // README link hosts (as text only — never opened)
+  const urls = [...readme.matchAll(/https?:\/\/[^\s)\]"'>]+/g)].map((m) => m[0]);
+  const offsite = [...new Set(urls.map(hostOf).filter((h) => h && !GITHUB.test(h) && !BADGE.test(h)))];
+  const offsiteDlUrls = offsiteDownloadLinks(readme);
+  const offsiteDl = [...new Set(offsiteDlUrls.map(hostOf))];
+  const apiKeys = [...new Set(readme.match(API_KEY_VAR) || [])].filter((k) => k !== "GITHUB_TOKEN");
+
+  const flags = [];
+  const flag = (w, id, detail) => flags.push({ w, id, detail });
+
+  if (ownerAge !== null && owner.followers === 0 && (owner.public_repos ?? 0) <= 10)
+    flag(1, "owner-solo", `owner: ${owner.public_repos} repos · 0 followers · account ${ownerAge} days old`);
+  if (ownerAge !== null && ownerAge < 150)
+    flag(2, "owner-fresh", `owner account is only ${ownerAge} days old (created ${owner.created_at.slice(0, 10)})`);
+  if (repoAge < 30) flag(1, "repo-fresh", `repo is ${repoAge} days old`);
+
+  if (repo.stargazers_count >= 10 && repo.forks_count === 0 && repoAge < 90)
+    flag(3, "stars-bought", `${repo.stargazers_count}★ against 0 forks in ${repoAge} days — bought-stars pattern`);
+  else if (repo.stargazers_count >= 200 && repo.forks_count > 0 && repo.stargazers_count / repo.forks_count > 200)
+    flag(1, "stars-ratio", `star/fork ratio = ${Math.round(repo.stargazers_count / repo.forks_count)} (high; weak signal alone)`);
+
+  if (topics.length >= 12) flag(2, "topic-flood", `${topics.length} topics (max is 20) — search-poisoning pattern`);
+
+  if (offsiteDl.length) flag(3, "offsite-download", `download button leaves GitHub for: ${offsiteDl.join(", ")} — avoids GitHub's scanning`);
+  if (offsite.some((h) => /virustotal\.com$/.test(h)))
+    flag(2, "virustotal-prop", "VirusTotal link in README as \"proof it's clean\" — a known distribution trick");
+
+  const archives = assets.filter((n) => /\.(zip|rar|7z|exe|msi|dmg|apk)$/i.test(n));
+  if (archives.length && repo.size < 100)
+    flag(2, "binary-over-source", `binary release assets (${brief(archives)}) while the code is only ${repo.size}KB`);
+  else if (archives.length) flag(1, "binary-asset", `binary release assets: ${brief(archives)}`);
+
+  if (repo.size < 60 && readme.length > 1500)
+    flag(2, "tiny-repo", `repo is ${repo.size}KB against a ${readme.length}-character README — marketing without code`);
+  if (!repo.language)
+    flag(1, "no-source", "GitHub detects no programming language — the repo may hold no source code at all");
+
+  const spdx = repo.license?.spdx_id ?? null;
+  if (!spdx)
+    flag(1, "no-license", "no licence — you may not copy files from it");
+  else if (spdx === "NOASSERTION")
+    // GitHub could not classify the licence: a custom one. These often restrict company use.
+    flag(1, "custom-license", "custom licence GitHub cannot classify — read LICENSE; it may restrict commercial use");
+  else if (/^AGPL/i.test(spdx))
+    flag(1, "agpl", `licence ${spdx} — network use triggers source-sharing; read the full LICENSE for added commercial terms`);
+  const commercial = readme.match(COMMERCIAL);
+  if (commercial)
+    flag(2, "commercial-terms", `README mentions paid terms — «${commercial[0].slice(0, 70)}»; business use may need a paid licence`);
+
+  if (apiKeys.length)
+    flag(1, "needs-api-key", `README asks for ${brief(apiKeys, 4)} — check whether the core feature is a paid external API`);
+
+  if (commits !== null && commits <= 3 && repoAge > 2)
+    flag(1, "no-history", `only ${commits} commits — no development history`);
+  if (daysBetween(repo.created_at, repo.pushed_at) < 2 && repoAge > 7)
+    flag(1, "single-burst", "all content pushed within 2 days, then nothing");
+
+  const ob = await ownerBurst(repo.owner.login).catch(() => null);
+  if (ob?.burst)
+    flag(3, "creation-burst", `owner created ${ob.burst.count} repos with identical content within ${ob.burst.spanMin} min (${brief(ob.burst.names, 5)}) — search-poisoning copies`);
+
+  for (const [re, label] of BAIT) {
+    const m = readme.match(re) || (repo.description || "").match(re);
+    if (m) flag(2, "bait-phrase", `${label} — «${m[0].slice(0, 60)}»`);
+  }
+
+  return {
+    ref, ...scored(flags), flags,
+    facts: {
+      created: repo.created_at.slice(0, 10), pushed: repo.pushed_at.slice(0, 10), ageDays: repoAge,
+      stars: repo.stargazers_count, forks: repo.forks_count, issues: repo.open_issues_count,
+      sizeKB: repo.size, lang: repo.language, license: spdx, archived: repo.archived,
+      topics: topics.length, commits, contributors, releases: releases.length,
+      assets, offsiteHosts: offsite, offsiteDlUrls, apiKeys,
+      owner: owner ? { login: owner.login, created: owner.created_at.slice(0, 10), repos: owner.public_repos, followers: owner.followers } : null,
+      description: repo.description,
+    },
+  };
+}
+
+function report(r) {
+  if (r.error) return console.log(`\n## ${r.ref}\n  ⚠️ ${r.error}`);
+  const f = r.facts;
+  const cap = (arr, n) => arr.slice(0, n).join(", ") + (arr.length > n ? ` …+${arr.length - n}` : "");
+  console.log(`\n## ${r.level} ${r.ref} — flag score ${r.score}`);
+  console.log(`  created ${f.created} (${f.ageDays} days ago) · last push ${f.pushed}${f.archived ? " · ARCHIVED" : ""}`);
+  console.log(`  ${f.stars}★ · ${f.forks} forks · ${f.issues} issues · ${f.sizeKB}KB · ${f.lang ?? "no language"} · licence ${f.license ?? "missing"}`);
+  console.log(`  ${f.commits ?? "?"} commits · ${f.contributors ?? "?"} contributors · ${f.topics} topics · ${f.releases} releases`);
+  if (f.owner) console.log(`  owner ${f.owner.login}: account since ${f.owner.created} · ${f.owner.repos} repos · ${f.owner.followers} followers`);
+  if (f.assets.length) console.log(`  release assets (${f.assets.length}): ${cap(f.assets, 6)}`);
+  if (f.offsiteHosts.length) console.log(`  README hosts outside GitHub (${f.offsiteHosts.length}): ${cap(f.offsiteHosts, 10)}`);
+  if (!r.flags.length) console.log("  ✅ no flags — this is not a safety certificate, only the absence of the checked signals.");
+  else {
+    console.log("  flags:");
+    for (const fl of r.flags.sort((a, b) => b.w - a.w)) console.log(`   · [${fl.w}] ${fl.id} — ${fl.detail}`);
+  }
+}
+
+// Offline self-test on real README lines (anonymised). Runs against the same constants above,
+// so it cannot go stale. Run it after any change to DL_WORDS / INFRA / BADGE / COMMERCIAL.
+const SELFTEST = [
+  ["npm downloads stats badge", '[![npm downloads](https://img.shields.io/npm/dm/pkg.svg)](https://npmcharts.com/compare/pkg)', []],
+  ["download button to a GitHub release", "[Download `app.zip`](https://github.com/o/r/releases/download/v1/app.zip)", []],
+  ["VirusTotal line (has its own flag)", "Scan of the download: https://www.virustotal.com/gui/file/abc", []],
+  ["Download_ badge to a throwaway github.io page", '[![](https://img.shields.io/badge/Download_App_1.1-Blue)](https://random-name-796.github.io)', ["random-name-796.github.io"]],
+  ["Arabic download call to an unknown host", "[تحميل النسخة](https://files.example-cdn.test/app.exe)", ["files.example-cdn.test"]],
+  ["setup badge to a file host", '[![Setup](https://img.shields.io/badge/setup-now-green)](https://mega.nz/file/xyz)', ["mega.nz"]],
+  ["official PyTorch wheel index", "pip install torch --index-url https://download.pytorch.org/whl/cu126", []],
+  ["model weights from HuggingFace", "Models download automatically from https://huggingface.co/org/model", []],
+  ["YouTube tutorial about downloading", "Download and install steps: https://youtu.be/abc123?t=240", []],
+  ["download word in prose, docs link next to it",
+   "You can download the latest release on the [releases page](https://github.com/o/r/releases/latest). For GUI usage, see the [documentation](https://docs.example.test/desktop.html).", []],
+  ["donate badge next to a #download link",
+   '<a href="https://paypal.me/someone/usd"><img src="https://img.shields.io/badge/Donate-PayPal-green.svg" /></a> <a href="https://github.com/o/r#download"><img src="https://img.shields.io/github/v/release/o/r" /></a>', []],
+  ["download word outside the link text",
+   "Download and decompress [ffmpeg-static](https://www.johnvansickle.com/ffmpeg/ffmpeg-amd64-static.tar.xz), then", []],
+  ["weights from an official model host", "You can download this model from [ModelScope](https://modelscope.cn/models/x/y) or [HuggingFace](https://huggingface.co/x)", []],
+  ["\"Download FFmpeg\" link to ffmpeg.org", "* **Windows**: [Download FFmpeg](https://ffmpeg.org/download.html) and configure Path", []],
+];
+const COMMERCIAL_TEST = [
+  ["AGPL with a paid commercial licence", "Licensed under AGPL-3.0. For commercial use, please purchase a commercial license.", true],
+  ["enterprise licence offer", "An Enterprise License is available for teams.", true],
+  ["company licence for some entities", "Note that for some entities a company license is needed.", true],
+  ["plain MIT notice", "Released under the MIT License. Commercial use is permitted.", false],
+];
+const BAIT_TEST = [
+  ["reverse proxy to a paid AI API", "Use GPT-4 for free through our reverse proxy", true],
+  ["plain networking reverse proxy", "Put an nginx reverse proxy in front of the MCP server on your LAN.", false],
+  ["crack language", "Includes keygen and pre-activated build", true],
+  ["\"bypass:\" is not a password", "bypass: true", false],
+];
+const KEY_TEST = [
+  ["paid-API env var", "export ACME_API_KEY=your-key", ["ACME_API_KEY"]],
+  ["optional GitHub token is ignored", "Set GITHUB_TOKEN to raise the rate limit", []],
+  ["prose without env vars", "No API key is needed.", []],
+];
+
+function selftest() {
+  let pass = 0;
+  for (const [name, line, expect] of SELFTEST) {
+    const got = offsiteDownloadHosts(line);
+    const ok = JSON.stringify(got) === JSON.stringify(expect);
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} download: ${name}${ok ? "" : `\n     expected=${JSON.stringify(expect)} got=${JSON.stringify(got)}`}`);
+  }
+  for (const [name, text, expect] of COMMERCIAL_TEST) {
+    const ok = COMMERCIAL.test(text) === expect;
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} licence: ${name}`);
+  }
+  for (const [name, text, expect] of BAIT_TEST) {
+    const ok = BAIT.some(([re]) => re.test(text)) === expect;
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} bait: ${name}`);
+  }
+  for (const [name, text, expect] of KEY_TEST) {
+    const got = [...new Set(text.match(API_KEY_VAR) || [])].filter((k) => k !== "GITHUB_TOKEN");
+    const ok = JSON.stringify(got) === JSON.stringify(expect);
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} api-key: ${name}${ok ? "" : ` — expected=${JSON.stringify(expect)} got=${JSON.stringify(got)}`}`);
+  }
+  const at = (m) => new Date(Date.UTC(2026, 8, 21, 8, 59) + m * 60_000).toISOString();
+  const mk = (n, gap, sig) => Array.from({ length: n }, (_, i) => ({ name: `r${i}`, created_at: at(i * gap), sig: typeof sig === "function" ? sig(i) : sig }));
+  const BURST = [
+    ["13 copies with one README within a minute", mk(13, 0.08, "readme:x"), 13],
+    ["org migrated 10 repos at once, different content", mk(10, 0.5, (i) => `readme:${i}`), null],
+    ["5 identical repos a day apart", mk(5, 1440, "readme:x"), null],
+    ["only 4 identical copies (below threshold)", mk(4, 1, "readme:x"), null],
+    ["no README and no description — no evidence", mk(8, 1, null), null],
+    ["template README carrying each repo's name ⇒ identical after normalising",
+      mk(6, 0.5, null).map((r) => ({ ...r, sig: readmeSig(`Demo https://hf.co/spaces/acct/${r.name} · ${r.name} docs`, r.name) })), 6],
+    ["genuinely different READMEs stay different after normalising",
+      mk(6, 0.5, null).map((r, i) => ({ ...r, sig: readmeSig(`Project ${r.name}: feature ${i * 7}`, r.name) })), null],
+    ["burst of 6 inside an account with other repos", [...mk(6, 1, "desc:Same AI"), ...mk(4, 1, (i) => `readme:o${i}`)], 6],
+  ];
+  for (const [name, repos, expect] of BURST) {
+    const got = creationBurst(repos)?.count ?? null;
+    const ok = got === expect;
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} burst: ${name}${ok ? "" : ` — expected=${expect} got=${got}`}`);
+  }
+  const PAY = "https://short.example.test/abc", VENDOR = "https://www.vendor.example.test/products/app";
+  const it = (owner, age, urls) => ({ ref: `${owner}/r`, owner, ownerAgeDays: age, urls });
+  const CAMP = [
+    ["5 fresh accounts, one shared download link", ["acct1", "acct2", "acct3", "acct4", "acct5"].map((o) => it(o, 33, [PAY])), 5],
+    ["3 old accounts pointing at the vendor's official page", [it("a", 900, [VENDOR]), it("b", 1500, [VENDOR]), it("c", 400, [VENDOR])], 0],
+    ["only 2 fresh accounts (below threshold)", [it("a", 20, [PAY]), it("b", 30, [PAY])], 0],
+    ["2 fresh + 3 old with the same link", [it("a", 20, [PAY]), it("b", 30, [PAY]), it("c", 900, [PAY]), it("d", 900, [PAY]), it("e", 900, [PAY])], 0],
+    ["one account with three repos is not cross-account", [0, 1, 2].map((i) => ({ ...it("solo", 10, [PAY]), ref: `solo/r${i}` })), 0],
+    ["different links on the same host are not grouped", [it("a", 10, [PAY]), it("b", 10, [PAY + "x"]), it("c", 10, [PAY + "y"])], 0],
+  ];
+  for (const [name, items, expect] of CAMP) {
+    const got = crossOwnerCampaigns(items).size;
+    const ok = got === expect;
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} campaign: ${name}${ok ? "" : ` — expected=${expect} got=${got}`}`);
+  }
+  const total = SELFTEST.length + COMMERCIAL_TEST.length + BAIT_TEST.length + KEY_TEST.length + BURST.length + CAMP.length;
+  console.log(`\n${pass}/${total} passed`);
+  process.exitCode = pass === total ? 0 : 1;
+}
+
+async function main() {
+  if (!args.length) {
+    console.error("usage: repo_triage.mjs <url|owner/repo|github.com/user> [...] | --topic <name> | --selftest  [--json]");
+    process.exitCode = 2;
+    return;
+  }
+  try {
+    let refs = [];
+    const ti = args.indexOf("--topic");
+    if (ti !== -1) {
+      const topic = args[ti + 1];
+      if (!topic) throw new Error("--topic needs a topic name");
+      const r = await gh(`/search/repositories?q=topic:${encodeURIComponent(topic)}&per_page=30`);
+      refs = (r?.items || []).map((i) => i.full_name);
+      console.log(`# topic \`${topic}\` — ${r?.total_count ?? 0} repos`);
+      if (!refs.length) console.log("  (no repos — a topic page existing does not mean anything is in it)");
+    } else {
+      refs = args.map(parseRef).filter(Boolean);
+      // An account link without a repo (github.com/<login>) ⇒ check the account: creation burst + owner facts
+      const owners = args.filter((a) => !parseRef(a))
+        .map((a) => String(a).match(/github\.com\/([^/\s?#]+)\/?$/i)?.[1]).filter(Boolean);
+      for (const login of owners) {
+        const o = await gh(`/users/${login}`);
+        if (!o) { console.log(`\n## ${login}\n  ⚠️ account not found (404)`); continue; }
+        const ob = await ownerBurst(login);
+        const res = { owner: login, type: o.type, created: o.created_at.slice(0, 10), ageDays: daysSince(o.created_at),
+          repos: o.public_repos, followers: o.followers, burst: ob.burst };
+        if (asJson) console.log(JSON.stringify(res, null, 2));
+        else {
+          console.log(`\n## ${ob.burst ? "🟡" : "🟢"} account ${login} (${o.type})`);
+          console.log(`  created ${res.created} (${res.ageDays} days ago) · ${o.public_repos} repos · ${o.followers} followers`);
+          console.log(ob.burst
+            ? `   · [3] creation-burst — ${ob.burst.count} repos with identical content within ${ob.burst.spanMin} min: ${ob.burst.names.join(", ")}`
+            : "  ✅ no creation burst — only this signal is absent; not a safety certificate.");
+        }
+      }
+      if (!refs.length && !owners.length) throw new Error("could not read any repo or account link from the arguments");
+      if (refs.length) console.log(`# repo_triage — ${refs.length} repo(s)`);
+    }
+
+    const results = [];
+    for (const ref of refs) results.push(await triage(ref));
+
+    // Batch flag: the same off-GitHub download link across ≥3 different fresh accounts
+    const camp = crossOwnerCampaigns(results.filter((r) => !r.error).map((r) => ({
+      ref: r.ref, owner: r.facts.owner?.login ?? r.ref.split("/")[0],
+      ownerAgeDays: r.facts.owner ? daysSince(r.facts.owner.created) : null, urls: r.facts.offsiteDlUrls,
+    })));
+    for (const r of results) {
+      const c = camp.get(r.ref);
+      if (!c) continue;
+      r.flags.push({ w: 3, id: "cross-owner-campaign",
+        detail: `same download link ${c.url} on ${c.owners.length} different fresh accounts in this batch (${c.owners.slice(0, 5).join(", ")}${c.owners.length > 5 ? " …" : ""}) — coordinated campaign` });
+      Object.assign(r, scored(r.flags));
+    }
+
+    if (!refs.length) return;
+    if (asJson) console.log(JSON.stringify(results, null, 2));
+    else {
+      results.forEach(report);
+      console.log(
+        "\n---\n🔴 ≥7 · 🟡 3–6 · 🟢 <3 — flags, not a verdict. 🟢 means the checked signals did not" +
+          " appear, not that the repo is safe. Finish with the manual checks in SKILL.md."
+      );
+    }
+  } catch (e) {
+    console.error(`✖ ${e.message}`);
+    // Not process.exit(): on Windows it can crash libuv while fetch sockets are still closing.
+    process.exitCode = 1;
+  }
+}
+
+if (args.includes("--selftest")) selftest();
+else await main();
