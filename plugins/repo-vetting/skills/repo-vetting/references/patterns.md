@@ -31,7 +31,8 @@ it calls.
 `*.github.io` site or a file host), and the repo holds a folder with an odd name containing a zip or exe.
 **Why it works:** the system-requirements list makes it feel like real software; the GitHub URL makes
 it feel reviewed.
-**Check:** `gh api repos/<owner>/<repo>/contents` — metadata only. Zero source files + external download
+**Check:** `curl -s https://api.github.com/repos/<owner>/<repo>/contents` (or the file tree in the
+browser) — names and sizes only, nothing downloaded. Zero source files + external download
 + odd folder = likely scam. Do not download the archive to "take a look".
 
 ## 4. Topic flooding

@@ -15,8 +15,9 @@
 //   node repo_triage.mjs --selftest            (offline, checks the detectors)
 //   add --json for machine-readable output.
 //
-// Rate limit: unauthenticated = 60 requests/hour (about 6–9 repos). If GITHUB_TOKEN is set it is
-// used to raise the limit — fully optional, the script works without it.
+// Rate limit: unauthenticated = 60 requests/hour, and one repo costs 7–15 requests (about 4–8 repos).
+// If GITHUB_TOKEN is set it is used to raise the limit — optional; the script works without it, caps
+// --topic at 6 repos, and still prints what it scanned if the limit runs out mid-batch.
 //
 // Requires Node 18+ (global fetch).
 
@@ -65,10 +66,15 @@ async function countVia(path) {
   return Array.isArray(body) ? body.length : null;
 }
 
+// GitHub logins hold only letters, digits and hyphens — so "github.com/user" (no scheme) is not
+// read as owner "github.com". First path segments that are site pages, not owners, are refused.
+const NOT_OWNER = /^(?:topics|orgs|search|collections|marketplace|settings|features|explore|sponsors|users)$/i;
 const parseRef = (s) => {
-  const m = String(s).match(/github\.com\/([^/\s]+)\/([^/\s?#]+)/i) || String(s).match(/^([^/\s:]+)\/([^/\s]+)$/);
-  return m ? `${m[1]}/${m[2].replace(/\.git$/, "")}` : null;
+  const m = String(s).match(/github\.com\/([A-Za-z0-9-]+)\/([^/\s?#]+)/i) || String(s).match(/^([A-Za-z0-9-]+)\/([A-Za-z0-9._-]+)$/);
+  return m && !NOT_OWNER.test(m[1]) ? `${m[1]}/${m[2].replace(/\.git$/, "")}` : null;
 };
+const topicOf = (s) => String(s).match(/github\.com\/topics\/([^/\s?#]+)/i)?.[1] ?? null;
+const RATE = /rate limit/i;
 
 // Bait phrases — taken from repos that were actually rejected, not guessed
 const BAIT = [
@@ -77,9 +83,9 @@ const BAIT = [
   // Only next to a paid AI service: a plain "reverse proxy" is normal networking (nginx in front of a server).
   [/reverse\s+prox(?:y|ies)[^.\n]{0,60}(?:openai|chatgpt|gpt-?[45]|claude|anthropic|copilot|gemini|midjourney)|(?:openai|chatgpt|gpt-?[45]|claude|anthropic|copilot|gemini|midjourney)[^.\n]{0,60}reverse\s+prox(?:y|ies)/i, "\"reverse proxy\" for a paid AI service"],
   [/\b(?:crack(?:ed)?|keygen|activat(?:or|ion\s+key)|licen[cs]e\s+key\s+free|nulled|pre[- ]activated)\b/i, "crack / activation language"],
-  // [ \t] not \s: \s crossed a line break and matched "pass:" followed by a ```python fence.
-  // (?<![a-z]) keeps "bypass:" and "compass=" out.
-  [/(?<![a-z])pass(?:word)?[ \t]*[:=][ \t]*[^\s`]+|archive\s+password|winrar\s+password/i, "password-protected archive — dodges scanners"],
+  // A password counts only next to an archive word on the same line: config docs are full of
+  // POSTGRES_PASSWORD=postgres and "password: changeme". (?<![a-z]) keeps "bypass:" out.
+  [/(?:zip|rar|7z|archive|extract|unzip)[^\n]{0,60}(?<![a-z])pass(?:word)?[ \t]*[:=]|(?<![a-z])pass(?:word)?[ \t]*[:=][^\n]{0,60}(?:zip|rar|7z|archive|extract|unzip)|archive\s+password|winrar\s+password/i, "password-protected archive — dodges scanners"],
   [/disable\s+(?:your\s+)?(?:antivirus|windows\s+defender|smartscreen)/i, "asks you to disable protection"],
 ];
 
@@ -197,7 +203,7 @@ async function ownerBurst(login) {
   // 2) Normalised README — time-window candidates only, capped at 8 requests (60/hour without a token)
   const withSig = [];
   for (const r of cands.slice(0, 8)) {
-    const rd = await gh(`/repos/${r.full_name}/readme`, true).catch(() => null);
+    const rd = await gh(`/repos/${r.full_name}/readme`, true); // 404 ⇒ null; rate limit throws
     withSig.push({ name: r.name, created_at: r.created_at, sig: readmeSig(rd, r.name) });
   }
   return { total: repos.length, burst: creationBurst(withSig) };
@@ -214,7 +220,8 @@ async function triage(ref) {
 
   const owner = await gh(`/users/${repo.owner.login}`);
   const releases = (await gh(`/repos/${ref}/releases?per_page=10`)) || [];
-  const readme = (await gh(`/repos/${ref}/readme`, true).catch(() => null)) || "";
+  // No .catch: a swallowed rate-limit error would hide the README and silently skip the bait checks
+  const readme = (await gh(`/repos/${ref}/readme`, true)) || "";
   const contributors = await countVia(`/repos/${ref}/contributors`);
   const commits = await countVia(`/repos/${ref}/commits`);
 
@@ -282,14 +289,17 @@ async function triage(ref) {
   if (daysBetween(repo.created_at, repo.pushed_at) < 2 && repoAge > 7)
     flag(1, "single-burst", "all content pushed within 2 days, then nothing");
 
-  const ob = await ownerBurst(repo.owner.login).catch(() => null);
-  if (ob?.burst)
+  // The burst check is the most request-hungry; if it fails, say so instead of scoring green
+  const ob = await ownerBurst(repo.owner.login).catch((e) => ({ error: e.message }));
+  if (ob.burst)
     flag(3, "creation-burst", `owner created ${ob.burst.count} repos with identical content within ${ob.burst.spanMin} min (${brief(ob.burst.names, 5)}) — search-poisoning copies`);
 
-  for (const [re, label] of BAIT) {
+  // One flag for all bait found, so a single spammy README does not stack 2 points per phrase
+  const baits = BAIT.map(([re, label]) => {
     const m = readme.match(re) || (repo.description || "").match(re);
-    if (m) flag(2, "bait-phrase", `${label} — «${m[0].slice(0, 60)}»`);
-  }
+    return m && `${label} «${m[0].slice(0, 60)}»`;
+  }).filter(Boolean);
+  if (baits.length) flag(2, "bait-phrase", baits.join(" · "));
 
   return {
     ref, ...scored(flags), flags,
@@ -298,7 +308,7 @@ async function triage(ref) {
       stars: repo.stargazers_count, forks: repo.forks_count, issues: repo.open_issues_count,
       sizeKB: repo.size, lang: repo.language, license: spdx, archived: repo.archived,
       topics: topics.length, commits, contributors, releases: releases.length,
-      assets, offsiteHosts: offsite, offsiteDlUrls, apiKeys,
+      assets, offsiteHosts: offsite, offsiteDlUrls, apiKeys, burstChecked: !ob.error,
       owner: owner ? { login: owner.login, created: owner.created_at.slice(0, 10), repos: owner.public_repos, followers: owner.followers } : null,
       description: repo.description,
     },
@@ -316,6 +326,7 @@ function report(r) {
   if (f.owner) console.log(`  owner ${f.owner.login}: account since ${f.owner.created} · ${f.owner.repos} repos · ${f.owner.followers} followers`);
   if (f.assets.length) console.log(`  release assets (${f.assets.length}): ${cap(f.assets, 6)}`);
   if (f.offsiteHosts.length) console.log(`  README hosts outside GitHub (${f.offsiteHosts.length}): ${cap(f.offsiteHosts, 10)}`);
+  if (!f.burstChecked) console.log("  ⚠️ creation-burst NOT checked (GitHub request failed) — rerun later or with GITHUB_TOKEN");
   if (!r.flags.length) console.log("  ✅ no flags — this is not a safety certificate, only the absence of the checked signals.");
   else {
     console.log("  flags:");
@@ -355,6 +366,16 @@ const BAIT_TEST = [
   ["plain networking reverse proxy", "Put an nginx reverse proxy in front of the MCP server on your LAN.", false],
   ["crack language", "Includes keygen and pre-activated build", true],
   ["\"bypass:\" is not a password", "bypass: true", false],
+  ["database password in config docs", "POSTGRES_PASSWORD=postgres", false],
+  ["YAML password field", "password: changeme", false],
+  ["archive password next to the download", "Extract the zip. Password: 2024", true],
+];
+const REF_TEST = [
+  ["full repo URL", "https://github.com/owner/repo", "owner/repo", null],
+  ["owner/repo shorthand", "owner/repo.git", "owner/repo", null],
+  ["account without scheme is not a repo", "github.com/someuser", null, null],
+  ["topic page URL is a topic, not a repo", "https://github.com/topics/some-topic", null, "some-topic"],
+  ["org page is not a repo", "github.com/orgs/acme", null, null],
 ];
 const KEY_TEST = [
   ["paid-API env var", "export ACME_API_KEY=your-key", ["ACME_API_KEY"]],
@@ -379,6 +400,11 @@ function selftest() {
     const ok = BAIT.some(([re]) => re.test(text)) === expect;
     if (ok) pass++;
     console.log(`${ok ? "✅" : "❌"} bait: ${name}`);
+  }
+  for (const [name, input, ref, topic] of REF_TEST) {
+    const ok = parseRef(input) === ref && topicOf(input) === topic;
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} input: ${name}${ok ? "" : ` — ref=${parseRef(input)} topic=${topicOf(input)}`}`);
   }
   for (const [name, text, expect] of KEY_TEST) {
     const got = [...new Set(text.match(API_KEY_VAR) || [])].filter((k) => k !== "GITHUB_TOKEN");
@@ -422,40 +448,50 @@ function selftest() {
     if (ok) pass++;
     console.log(`${ok ? "✅" : "❌"} campaign: ${name}${ok ? "" : ` — expected=${expect} got=${got}`}`);
   }
-  const total = SELFTEST.length + COMMERCIAL_TEST.length + BAIT_TEST.length + KEY_TEST.length + BURST.length + CAMP.length;
+  const total = SELFTEST.length + COMMERCIAL_TEST.length + BAIT_TEST.length + REF_TEST.length + KEY_TEST.length + BURST.length + CAMP.length;
   console.log(`\n${pass}/${total} passed`);
   process.exitCode = pass === total ? 0 : 1;
 }
 
+// Headers and notes go to stderr in --json mode, so stdout is exactly one JSON document
+const info = (msg) => (asJson ? console.error : console.log)(msg);
+const TOPIC_CAP_NO_TOKEN = 6;
+
 async function main() {
   if (!args.length) {
-    console.error("usage: repo_triage.mjs <url|owner/repo|github.com/user> [...] | --topic <name> | --selftest  [--json]");
+    console.error("usage: repo_triage.mjs <url|owner/repo|github.com/user|github.com/topics/name> [...] | --topic <name> | --selftest  [--json]");
     process.exitCode = 2;
     return;
   }
+  const accounts = [];
+  const results = [];
   try {
     let refs = [];
     const ti = args.indexOf("--topic");
-    if (ti !== -1) {
-      const topic = args[ti + 1];
-      if (!topic) throw new Error("--topic needs a topic name");
+    const topic = ti !== -1 ? args[ti + 1] : args.map(topicOf).find(Boolean);
+    if (ti !== -1 && !topic) throw new Error("--topic needs a topic name");
+    if (topic) {
       const r = await gh(`/search/repositories?q=topic:${encodeURIComponent(topic)}&per_page=30`);
       refs = (r?.items || []).map((i) => i.full_name);
-      console.log(`# topic \`${topic}\` — ${r?.total_count ?? 0} repos`);
-      if (!refs.length) console.log("  (no repos — a topic page existing does not mean anything is in it)");
+      info(`# topic \`${topic}\` — ${r?.total_count ?? 0} repos`);
+      if (!refs.length) info("  (no repos — a topic page existing does not mean anything is in it)");
+      if (!process.env.GITHUB_TOKEN && refs.length > TOPIC_CAP_NO_TOKEN) {
+        info(`  (no GITHUB_TOKEN: scanning the first ${TOPIC_CAP_NO_TOKEN} of ${refs.length} to stay inside 60 requests/hour; set a token for the full page)`);
+        refs = refs.slice(0, TOPIC_CAP_NO_TOKEN);
+      }
     } else {
       refs = args.map(parseRef).filter(Boolean);
       // An account link without a repo (github.com/<login>) ⇒ check the account: creation burst + owner facts
       const owners = args.filter((a) => !parseRef(a))
-        .map((a) => String(a).match(/github\.com\/([^/\s?#]+)\/?$/i)?.[1]).filter(Boolean);
+        .map((a) => String(a).match(/github\.com\/([A-Za-z0-9-]+)\/?$/i)?.[1]).filter((l) => l && !NOT_OWNER.test(l));
       for (const login of owners) {
         const o = await gh(`/users/${login}`);
-        if (!o) { console.log(`\n## ${login}\n  ⚠️ account not found (404)`); continue; }
+        if (!o) { accounts.push({ owner: login, error: "account not found (404)" }); info(`\n## ${login}\n  ⚠️ account not found (404)`); continue; }
         const ob = await ownerBurst(login);
         const res = { owner: login, type: o.type, created: o.created_at.slice(0, 10), ageDays: daysSince(o.created_at),
           repos: o.public_repos, followers: o.followers, burst: ob.burst };
-        if (asJson) console.log(JSON.stringify(res, null, 2));
-        else {
+        accounts.push(res);
+        if (!asJson) {
           console.log(`\n## ${ob.burst ? "🟡" : "🟢"} account ${login} (${o.type})`);
           console.log(`  created ${res.created} (${res.ageDays} days ago) · ${o.public_repos} repos · ${o.followers} followers`);
           console.log(ob.burst
@@ -463,12 +499,22 @@ async function main() {
             : "  ✅ no creation burst — only this signal is absent; not a safety certificate.");
         }
       }
-      if (!refs.length && !owners.length) throw new Error("could not read any repo or account link from the arguments");
-      if (refs.length) console.log(`# repo_triage — ${refs.length} repo(s)`);
+      if (!refs.length && !owners.length) throw new Error("could not read any repo, account or topic link from the arguments");
+      if (refs.length) info(`# repo_triage — ${refs.length} repo(s)`);
     }
 
-    const results = [];
-    for (const ref of refs) results.push(await triage(ref));
+    // Per-repo errors never discard what was already scanned. On a rate limit, stop and list the rest.
+    for (const [i, ref] of refs.entries()) {
+      try {
+        results.push(await triage(ref));
+      } catch (e) {
+        results.push({ ref, error: e.message });
+        if (RATE.test(e.message)) {
+          for (const rest of refs.slice(i + 1)) results.push({ ref: rest, error: "not scanned — rate limit reached" });
+          break;
+        }
+      }
+    }
 
     // Batch flag: the same off-GitHub download link across ≥3 different fresh accounts
     const camp = crossOwnerCampaigns(results.filter((r) => !r.error).map((r) => ({
@@ -482,21 +528,22 @@ async function main() {
         detail: `same download link ${c.url} on ${c.owners.length} different fresh accounts in this batch (${c.owners.slice(0, 5).join(", ")}${c.owners.length > 5 ? " …" : ""}) — coordinated campaign` });
       Object.assign(r, scored(r.flags));
     }
-
-    if (!refs.length) return;
-    if (asJson) console.log(JSON.stringify(results, null, 2));
-    else {
-      results.forEach(report);
-      console.log(
-        "\n---\n🔴 ≥7 · 🟡 3–6 · 🟢 <3 — flags, not a verdict. 🟢 means the checked signals did not" +
-          " appear, not that the repo is safe. Finish with the manual checks in SKILL.md."
-      );
-    }
   } catch (e) {
     console.error(`✖ ${e.message}`);
     // Not process.exit(): on Windows it can crash libuv while fetch sockets are still closing.
     process.exitCode = 1;
   }
+
+  if (asJson) {
+    if (accounts.length || results.length) console.log(JSON.stringify({ accounts, repos: results }, null, 2));
+  } else if (results.length) {
+    results.forEach(report);
+    console.log(
+      "\n---\n🔴 ≥7 · 🟡 3–6 · 🟢 <3 — flags, not a verdict. 🟢 means the checked signals did not" +
+        " appear, not that the repo is safe. Finish with the manual checks in SKILL.md."
+    );
+  }
+  if (results.some((r) => r.error && RATE.test(r.error))) process.exitCode = 1;
 }
 
 if (args.includes("--selftest")) selftest();

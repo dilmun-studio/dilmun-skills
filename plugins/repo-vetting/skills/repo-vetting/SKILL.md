@@ -1,6 +1,6 @@
 ---
 name: repo-vetting
-description: "Vet a GitHub repo, tool, plugin, or skill BEFORE you install it, run it, or copy code from it. Runs a key-free metadata scan (no downloads, nothing executed) for scam and spam signals: off-GitHub download buttons, bought stars, keyword-stuffed topics, creation bursts, binaries without source, crack/bait phrases. Then walks the manual checks a scanner cannot do: licence traps (AGPL + paid commercial terms, no licence), thin clients for paid APIs, unsafe install methods. Use for \"is this repo safe?\", \"should I install this?\", \"vet this tool\", a GitHub link with an install question, a GitHub topic page, or هل هذا الريبو آمن / افحص هذه الأداة."
+description: "Vet a GitHub-hosted repo, tool, plugin, or skill before installing, running, or copying code from it. Runs a key-free GitHub-metadata scan (downloads nothing, runs nothing) for scam and spam signals — off-GitHub download buttons, bought stars, topic flooding, creation bursts, binaries without source, crack/bait phrases — then guides manual checks for licence traps, paid-API wrappers, and unsafe installs. Use when the user shares a GitHub repo, account, or topic link and asks whether it is safe, legit, a scam, worth installing, or usable commercially: \"is this repo safe?\", \"should I install X from GitHub?\", \"is this a scam?\", \"can we use this at work?\", هل هذا الريبو آمن، نثبّته؟، افحص هذه الأداة. Not for creating repos, reviewing PRs, or checking your own repo before publishing."
 ---
 
 # repo-vetting — افحص الريبو قبل أن تثبّته
@@ -23,12 +23,15 @@ Run it from this skill's folder, or pass the full path to `scripts/repo_triage.m
 Other inputs:
 - several repos at once: `node scripts/repo_triage.mjs owner/a owner/b owner/c` — this also enables the
   cross-account check (the same download link across 3+ fresh accounts)
-- a GitHub topic page: `--topic <topic-name>` — scans up to 30 repos under it
+- a GitHub topic page: pass the URL `https://github.com/topics/<name>` or `--topic <name>` — scans up
+  to 30 repos under it with a token, the first 6 without one
 - an account: `https://github.com/<login>` — checks for a creation burst
-- `--json` for machine-readable output; `--selftest` to check the detectors offline
+- `--json` for one JSON document on stdout (`{accounts, repos}`); `--selftest` to check the detectors offline
 
-No API key is needed (60 GitHub requests per hour, about 6–9 repos). Setting `GITHUB_TOKEN` raises the
-limit; it is optional.
+No API key is needed. Without one, GitHub allows 60 requests per hour and each repo costs 7–15, so
+expect about 4–8 repos per hour. Setting `GITHUB_TOKEN` raises the limit; it is optional. If the
+limit runs out mid-batch, the script still prints every repo it finished and lists the rest as
+"not scanned". A repo marked "creation-burst NOT checked" is missing that check, so rerun it later.
 
 The script prints facts and weighted flags. 🔴 ≥7 · 🟡 3–6 · 🟢 <3. **It never prints a verdict.**
 🟢 means the checked signals did not appear — not that the repo is safe.
@@ -43,10 +46,10 @@ The script prints facts and weighted flags. 🔴 ≥7 · 🟡 3–6 · 🟢 <3. 
 | `cross-owner-campaign` | 3 | Batch mode: the same off-GitHub download link on 3+ different fresh accounts. |
 | `owner-fresh` | 2 | Owner account under 150 days old. |
 | `topic-flood` | 2 | 12+ topics — the repo is tagged to appear in as many searches as possible. |
-| `virustotal-prop` | 2 | A VirusTotal link offered as proof the download is clean. |
-| `binary-over-source` | 2 | Release ships zip/exe/msi/dmg/apk while the repo is under 100KB. |
+| `virustotal-prop` | 2 | A VirusTotal link in the README — usually offered as proof the download is clean. |
+| `binary-over-source` | 2 | Release ships zip/rar/7z/exe/msi/dmg/apk while the repo is under 100KB. |
 | `tiny-repo` | 2 | Under 60KB of repo against a long README — marketing without code. |
-| `bait-phrase` | 2 | "Free ChatGPT/Claude", "free API keys", crack/keygen language, a password for an archive, "disable your antivirus". |
+| `bait-phrase` | 2 | One flag listing every match: "free ChatGPT/Claude", "free API keys", a reverse proxy for a paid AI service, crack/keygen language, a password next to an archive, "disable your antivirus". |
 | `commercial-terms` | 2 | The README mentions a commercial/enterprise licence. |
 | `no-source`, `no-license`, `custom-license`, `agpl`, `needs-api-key`, `no-history`, `single-burst`, `repo-fresh`, `owner-solo`, `stars-ratio`, `binary-asset` | 1 | Weak alone; they matter in combination. |
 
@@ -64,7 +67,8 @@ Do these even when the scan is 🟢. Details and examples are in `references/pat
    requests to a paid external API? Look for `*_API_KEY` env vars, a "Powered by" badge, and a pricing
    or "white label" link. A free MIT wrapper around a paid API is not a free tool.
 3. **Confirm there is source code.** List the files without downloading anything:
-   `gh api repos/<owner>/<repo>/contents --jq '.[].name'` (or open the file tree in the browser). A repo
+   `curl -s https://api.github.com/repos/<owner>/<repo>/contents` (names and sizes only, no key), or
+   open the file tree in the browser. A repo
    that is only a README, a "system requirements" list, and a folder with an archive is a delivery
    vehicle, not a project.
 4. **Check the install method.** `curl … | bash` or a VSIX from a domain you do not recognise: read the

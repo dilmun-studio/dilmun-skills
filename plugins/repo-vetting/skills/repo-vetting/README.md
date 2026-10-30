@@ -8,7 +8,7 @@ cannot make: licence traps, thin clients for paid APIs, and unsafe install metho
 
 ```
 node scripts/repo_triage.mjs https://github.com/owner/repo
-node scripts/repo_triage.mjs --topic some-topic        # vet a whole topic page
+node scripts/repo_triage.mjs https://github.com/topics/some-topic   # vet a topic page
 node scripts/repo_triage.mjs --selftest                # offline check of the detectors
 ```
 
@@ -17,7 +17,8 @@ checked signals were absent, not that the repo is safe. The patterns come from r
 vetted and rejected — see `references/patterns.md`.
 
 Requirements: Node 18+. No API key; `GITHUB_TOKEN` is optional and only raises GitHub's rate limit
-(60 requests/hour without it, about 6–9 repos).
+(60 requests/hour without it, about 4–8 repos). If the limit runs out mid-batch, the repos already
+scanned are still reported.
 
 ## ملخص بالعربية
 
