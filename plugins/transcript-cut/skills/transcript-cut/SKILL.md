@@ -1,6 +1,6 @@
 ---
 name: transcript-cut
-description: This skill should be used when editing raw talking-video or voice-over footage by its transcript — cutting filler words, silences, retakes, and off-script segments at word-boundary precision. Fully local and key-free (whisperX + ffmpeg), Arabic-aware. Triggers: "قص حسب الترانسكربت", "مونتاج بالنص", "transcript cut", "remove fillers", "قص الحشو", "نظف التسجيل".
+description: 'This skill should be used when editing raw talking-video or voice-over footage by its transcript — cutting filler words, silences, retakes, and off-script segments at word-boundary precision. Fully local and key-free (whisperX + ffmpeg), Arabic-aware. Triggers: "قص حسب الترانسكربت", "مونتاج بالنص", "transcript cut", "remove fillers", "قص الحشو", "نظف التسجيل".'
 version: 1.0.0
 author: Dilmun (دلمون)
 license: MIT
