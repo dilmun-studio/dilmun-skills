@@ -73,3 +73,12 @@ yourself:
 - Links to `download.pytorch.org`, `huggingface.co`, `ffmpeg.org`, package registries, and CI badges.
 - The word "download" in a sentence next to an unrelated docs or donate link — only the link's own text
   counts.
+- A small repo that does hold code — `tiny-repo` compares the README with the bytes of code, not with
+  the repo size.
+
+Still expect a genuine new project to score 🟡: a fresh account with no followers is a fact about it,
+and you have no track record to lean on. Read the code instead.
+
+Known false positive that remains: a genuine project whose download button points to its own website
+gets `offsite-download`, and a newly created organisation adds `owner-fresh`. Together they can reach 🔴
+on a popular, active repo. Check its commit history, contributors, and forks before you call it a scam.

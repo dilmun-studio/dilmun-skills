@@ -28,7 +28,7 @@ Other inputs:
 - an account: `https://github.com/<login>` — checks for a creation burst
 - `--json` for one JSON document on stdout (`{accounts, repos}`); `--selftest` to check the detectors offline
 
-No API key is needed. Without one, GitHub allows 60 requests per hour and each repo costs 7–15, so
+No API key is needed. Without one, GitHub allows 60 requests per hour and each repo costs 7–16, so
 expect about 4–8 repos per hour. Setting `GITHUB_TOKEN` raises the limit; it is optional. If the
 limit runs out mid-batch, the script still prints every repo it finished and lists the rest as
 "not scanned". A repo marked "creation-burst NOT checked" is missing that check, so rerun it later.
@@ -45,12 +45,12 @@ The script prints facts and weighted flags. 🔴 ≥7 · 🟡 3–6 · 🟢 <3. 
 | `creation-burst` | 3 | The owner created 5+ repos with identical content within 10 minutes — search-poisoning copies. |
 | `cross-owner-campaign` | 3 | Batch mode: the same off-GitHub download link on 3+ different fresh accounts. |
 | `owner-fresh` | 2 | Owner account under 150 days old. |
-| `topic-flood` | 2 | 12+ topics — the repo is tagged to appear in as many searches as possible. |
 | `virustotal-prop` | 2 | A VirusTotal link in the README — usually offered as proof the download is clean. |
 | `binary-over-source` | 2 | Release ships zip/rar/7z/exe/msi/dmg/apk while the repo is under 100KB. |
-| `tiny-repo` | 2 | Under 60KB of repo against a long README — marketing without code. |
+| `tiny-repo` | 2 | Under 60KB, and fewer bytes of code than characters of README — marketing without code. |
 | `bait-phrase` | 2 | One flag listing every match: "free ChatGPT/Claude", "free API keys", a reverse proxy for a paid AI service, crack/keygen language, a password next to an archive, "disable your antivirus". |
 | `commercial-terms` | 2 | The README mentions a commercial/enterprise licence. |
+| `topic-flood` | 1 | 12+ topics. Many healthy projects do this too, so look at whether the topics are related. |
 | `no-source`, `no-license`, `custom-license`, `agpl`, `needs-api-key`, `no-history`, `single-burst`, `repo-fresh`, `owner-solo`, `stars-ratio`, `binary-asset` | 1 | Weak alone; they matter in combination. |
 
 One weak flag on an otherwise healthy repo is normal. Several strong flags together are the pattern.

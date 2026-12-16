@@ -15,7 +15,7 @@
 //   node repo_triage.mjs --selftest            (offline, checks the detectors)
 //   add --json for machine-readable output.
 //
-// Rate limit: unauthenticated = 60 requests/hour, and one repo costs 7–15 requests (about 4–8 repos).
+// Rate limit: unauthenticated = 60 requests/hour, and one repo costs 7–16 requests (about 4–8 repos).
 // If GITHUB_TOKEN is set it is used to raise the limit — optional; the script works without it, caps
 // --topic at 6 repos, and still prints what it scanned if the limit runs out mid-batch.
 //
@@ -209,6 +209,17 @@ async function ownerBurst(login) {
   return { total: repos.length, burst: creationBurst(withSig) };
 }
 
+// A tiny repo is only suspicious when the README outweighs the code. Size alone flagged small
+// legitimate tools (a 20KB repo with working scripts) as "marketing without code".
+// codeBytes = sum of GitHub's /languages byte counts; Markdown is not counted there.
+export const TINY_KB = 60, LONG_README = 1500;
+export const tinyCandidate = (sizeKB, readmeLen) => sizeKB < TINY_KB && readmeLen > LONG_README;
+export const tinyWithoutCode = (sizeKB, readmeLen, codeBytes) => tinyCandidate(sizeKB, readmeLen) && codeBytes < readmeLen;
+
+// Weight 1: a topic count says nothing about whether the topics are related, and active projects
+// often fill the list. In a 30-repo topic scan it hit more genuine projects than spam repos.
+export const topicFlag = (n) => (n >= 12 ? { w: 1, detail: `${n} topics (max is 20) — weak alone; check whether they are related` } : null);
+
 const scored = (flags) => {
   const score = flags.reduce((s, f) => s + f.w, 0);
   return { score, level: score >= 7 ? "🔴" : score >= 3 ? "🟡" : "🟢" };
@@ -253,7 +264,8 @@ async function triage(ref) {
   else if (repo.stargazers_count >= 200 && repo.forks_count > 0 && repo.stargazers_count / repo.forks_count > 200)
     flag(1, "stars-ratio", `star/fork ratio = ${Math.round(repo.stargazers_count / repo.forks_count)} (high; weak signal alone)`);
 
-  if (topics.length >= 12) flag(2, "topic-flood", `${topics.length} topics (max is 20) — search-poisoning pattern`);
+  const tf = topicFlag(topics.length);
+  if (tf) flag(tf.w, "topic-flood", tf.detail);
 
   if (offsiteDl.length) flag(3, "offsite-download", `download button leaves GitHub for: ${offsiteDl.join(", ")} — avoids GitHub's scanning`);
   if (offsite.some((h) => /virustotal\.com$/.test(h)))
@@ -264,8 +276,12 @@ async function triage(ref) {
     flag(2, "binary-over-source", `binary release assets (${brief(archives)}) while the code is only ${repo.size}KB`);
   else if (archives.length) flag(1, "binary-asset", `binary release assets: ${brief(archives)}`);
 
-  if (repo.size < 60 && readme.length > 1500)
-    flag(2, "tiny-repo", `repo is ${repo.size}KB against a ${readme.length}-character README — marketing without code`);
+  if (tinyCandidate(repo.size, readme.length)) {
+    // One extra request, spent only on the few repos small enough to need it
+    const codeBytes = Object.values((await gh(`/repos/${ref}/languages`)) || {}).reduce((a, b) => a + b, 0);
+    if (tinyWithoutCode(repo.size, readme.length, codeBytes))
+      flag(2, "tiny-repo", `${codeBytes} bytes of code against a ${readme.length}-character README — marketing without code`);
+  }
   if (!repo.language)
     flag(1, "no-source", "GitHub detects no programming language — the repo may hold no source code at all");
 
@@ -383,6 +399,15 @@ const KEY_TEST = [
   ["prose without env vars", "No API key is needed.", []],
 ];
 
+const TINY_TEST = [
+  ["small repo with real code", 20, 2247, 30000, false],
+  ["small repo, README longer than the code", 4, 3000, 900, true],
+  ["small repo, no code at all", 2, 3000, 0, true],
+  ["small repo, short README", 5, 400, 0, false],
+  ["large repo is out of scope", 500, 9000, 0, false],
+];
+const TOPIC_TEST = [["11 topics", 11, null], ["12 topics weigh 1, not 2", 12, 1], ["20 topics weigh 1", 20, 1]];
+
 function selftest() {
   let pass = 0;
   for (const [name, line, expect] of SELFTEST) {
@@ -411,6 +436,16 @@ function selftest() {
     const ok = JSON.stringify(got) === JSON.stringify(expect);
     if (ok) pass++;
     console.log(`${ok ? "✅" : "❌"} api-key: ${name}${ok ? "" : ` — expected=${JSON.stringify(expect)} got=${JSON.stringify(got)}`}`);
+  }
+  for (const [name, size, readmeLen, code, expect] of TINY_TEST) {
+    const ok = tinyWithoutCode(size, readmeLen, code) === expect;
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} tiny: ${name}`);
+  }
+  for (const [name, n, expect] of TOPIC_TEST) {
+    const ok = (topicFlag(n)?.w ?? null) === expect;
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} topics: ${name}`);
   }
   const at = (m) => new Date(Date.UTC(2026, 8, 21, 8, 59) + m * 60_000).toISOString();
   const mk = (n, gap, sig) => Array.from({ length: n }, (_, i) => ({ name: `r${i}`, created_at: at(i * gap), sig: typeof sig === "function" ? sig(i) : sig }));
@@ -448,7 +483,7 @@ function selftest() {
     if (ok) pass++;
     console.log(`${ok ? "✅" : "❌"} campaign: ${name}${ok ? "" : ` — expected=${expect} got=${got}`}`);
   }
-  const total = SELFTEST.length + COMMERCIAL_TEST.length + BAIT_TEST.length + REF_TEST.length + KEY_TEST.length + BURST.length + CAMP.length;
+  const total = SELFTEST.length + COMMERCIAL_TEST.length + BAIT_TEST.length + REF_TEST.length + KEY_TEST.length + TINY_TEST.length + TOPIC_TEST.length + BURST.length + CAMP.length;
   console.log(`\n${pass}/${total} passed`);
   process.exitCode = pass === total ? 0 : 1;
 }
