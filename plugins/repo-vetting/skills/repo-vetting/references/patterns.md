@@ -64,7 +64,19 @@ accounts automatically.
 
 Any of these is a reject unless you have read and understood the code it runs.
 
-## 7. False positives the scanner already avoids
+## 7. The copied project with a swapped archive
+
+**What you see:** a believable README of a real open-source project, with real source files next to it.
+**What is behind it:** the project was copied and every link replaced in bulk with one archive committed
+inside the repo, such as `…/raw/refs/heads/main/<odd folder>/Software-v3.6.zip`. "Releases page",
+"GitHub issues", and even the badge images point at that zip.
+**Why it works:** the download stays on github.com, so it looks official, and there is source code to look at.
+**Check:** hover every button. If "Releases" does not go to `/releases`, stop. Search GitHub for the project
+name and find the original repo. The scanner reports this as `in-repo-archive`.
+**Known gap:** a bare archive URL in the text with no link around it (`pip install -r https://…/app.zip`)
+is not caught.
+
+## 8. False positives the scanner already avoids
 
 These looked like flags in early versions and are now excluded — useful to know when you read a README
 yourself:
@@ -75,6 +87,8 @@ yourself:
   counts.
 - A small repo that does hold code — `tiny-repo` compares the README with the bytes of code, not with
   the repo size.
+- A dataset, driver, or template zip committed in the repo — an archive counts only when the README's links
+  are mislabeled or mostly lead to that one file.
 
 Still expect a genuine new project to score 🟡: a fresh account with no followers is a fact about it,
 and you have no track record to lean on. Read the code instead.

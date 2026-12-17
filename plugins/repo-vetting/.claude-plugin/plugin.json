@@ -1,7 +1,7 @@
 {
   "name": "repo-vetting",
   "description": "Vet a GitHub repo before you install or copy from it — a key-free metadata scan (no downloads, nothing executed) for off-GitHub download buttons, bought stars, topic flooding, creation bursts, binaries without source and bait phrases, plus guided checks for licence traps, paid-API wrappers and unsafe installs.",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "author": {
     "name": "Dilmun (دلمون)",
     "url": "https://github.com/dilmun-studio"

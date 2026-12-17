@@ -1,6 +1,6 @@
 ---
 name: repo-vetting
-description: "Vet a GitHub-hosted repo, tool, plugin, or skill before installing, running, or copying code from it. Runs a key-free GitHub-metadata scan (downloads nothing, runs nothing) for scam and spam signals — off-GitHub download buttons, bought stars, topic flooding, creation bursts, binaries without source, crack/bait phrases — then guides manual checks for licence traps, paid-API wrappers, and unsafe installs. Use when the user shares a GitHub repo, account, or topic link and asks whether it is safe, legit, a scam, worth installing, or usable commercially: \"is this repo safe?\", \"should I install X from GitHub?\", \"is this a scam?\", \"can we use this at work?\", هل هذا الريبو آمن، نثبّته؟، افحص هذه الأداة. Not for creating repos, reviewing PRs, or checking your own repo before publishing."
+description: "Vet a GitHub-hosted repo, tool, plugin, or skill before installing, running, or copying code from it. Runs a key-free GitHub-metadata scan (downloads nothing, runs nothing) for scam and spam signals — off-GitHub download buttons, payload archives hidden inside the repo, bought stars, topic flooding, creation bursts, binaries without source, crack/bait phrases — then guides manual checks for licence traps, paid-API wrappers, and unsafe installs. Use when the user shares a GitHub repo, account, or topic link and asks whether it is safe, legit, a scam, worth installing, or usable commercially: \"is this repo safe?\", \"should I install X from GitHub?\", \"is this a scam?\", \"can we use this at work?\", هل هذا الريبو آمن، نثبّته؟، افحص هذه الأداة. Not for creating repos, reviewing PRs, or checking your own repo before publishing."
 ---
 
 # repo-vetting — افحص الريبو قبل أن تثبّته
@@ -41,6 +41,7 @@ The script prints facts and weighted flags. 🔴 ≥7 · 🟡 3–6 · 🟢 <3. 
 | Flag | Weight | What it means |
 |---|---|---|
 | `offsite-download` | 3 | A link whose own text says download/setup/installer leaves GitHub for an unknown host. Payloads hosted off GitHub escape its scanning. |
+| `in-repo-archive` | 3 | The README pushes you to a zip/exe committed inside the repo: a badge whose image source is the archive, a "Releases" or "Issues" link that leads to it, or one file taking more than half of all README links. A repo that only contains an archive is not flagged. |
 | `stars-bought` | 3 | 10+ stars, 0 forks, under 90 days old. |
 | `creation-burst` | 3 | The owner created 5+ repos with identical content within 10 minutes — search-poisoning copies. |
 | `cross-owner-campaign` | 3 | Batch mode: the same off-GitHub download link on 3+ different fresh accounts. |
@@ -90,7 +91,7 @@ Report in this order, short:
    - **Adopt** — no strong flags, licence fits the intended use, core feature is local.
    - **Take the idea only** — useful method, but licence, cost, or overlap rules out installing it.
    - **Reject** — paid key required for the core feature, licence does not fit, or unsafe install.
-   - **Likely scam** — off-GitHub download + no source, or a creation burst / cross-account campaign.
+   - **Likely scam** — off-GitHub download + no source, `in-repo-archive` with a mislabeled link, or a creation burst / cross-account campaign.
      Say this plainly and tell the user not to download anything from it.
 
 Never say a repo is "safe". Say which signals you checked and that none appeared.

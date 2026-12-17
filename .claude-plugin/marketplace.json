@@ -22,7 +22,7 @@
     {
       "name": "repo-vetting",
       "source": "./plugins/repo-vetting",
-      "description": "Vet a GitHub repo before you install or copy from it — key-free metadata scan for scam and spam signals (off-GitHub downloads, bought stars, topic flooding, creation bursts), plus guided checks for licence traps and paid-API wrappers. Downloads nothing, runs nothing."
+      "description": "Vet a GitHub repo before you install or copy from it — key-free metadata scan for scam and spam signals (off-GitHub downloads, payload archives inside the repo, bought stars, topic flooding, creation bursts), plus guided checks for licence traps and paid-API wrappers. Downloads nothing, runs nothing."
     }
   ]
 }

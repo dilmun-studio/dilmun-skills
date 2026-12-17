@@ -106,6 +106,18 @@ const BADGE = /(^|\.)shields\.io$|(^|\.)badgen\.net$|(^|\.)forthebadge\.com$|(^|
 
 const hostOf = (u) => { try { return new URL(u).host.toLowerCase(); } catch { return null; } };
 
+// Every README link as [text, target], absolute and relative
+function linkPairs(readme) {
+  const pairs = [];
+  // Markdown [text](url), including one level of nested image [![alt](img)](url)
+  for (const m of readme.matchAll(/\[((?:[^[\]]|\[[^\]]*\])*)\]\(\s*<?([^)\s>]+)/g))
+    pairs.push([m[1], m[2]]);
+  // HTML <a href="url"> … </a>
+  for (const m of readme.matchAll(/<a[^>]+href=["']([^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi))
+    pairs.push([m[2], m[1]]);
+  return pairs;
+}
+
 // Off-GitHub download targets in the README.
 // The scope is the link's own anchor text, not the line it sits on. Taking every link on a line
 // that mentions "download" flagged 6 of 10 legitimate repos (a docs link next to "download the
@@ -114,22 +126,45 @@ const hostOf = (u) => { try { return new URL(u).host.toLowerCase(); } catch { re
 export const offsiteDownloadHosts = (readme) => [...new Set(offsiteDownloadLinks(readme).map(hostOf))];
 
 export function offsiteDownloadLinks(readme) {
-  const pairs = [];
-  // Markdown [text](url), including one level of nested image [![alt](img)](url)
-  for (const m of readme.matchAll(/\[((?:[^[\]]|\[[^\]]*\])*)\]\(\s*(https?:\/\/[^)\s]+)/g))
-    pairs.push([m[1], m[2]]);
-  // HTML <a href="url"> … </a>
-  for (const m of readme.matchAll(/<a[^>]+href=["'](https?:\/\/[^"']+)["'][^>]*>([\s\S]*?)<\/a>/gi))
-    pairs.push([m[2], m[1]]);
-
   return [...new Set(
-    pairs
+    linkPairs(readme).filter(([, url]) => /^https?:\/\//.test(url))
       // The checked text includes the image alt and URL, because spam badges carry the label
       // inside the badge URL itself (`shields.io/badge/Download_App_1.1-Blue`).
       .filter(([anchor]) => DL_WORDS.test(anchor))
       .map(([, url]) => url.replace(/[/#]+$/, ""))
       .filter((u) => { const h = hostOf(u); return h && !GITHUB.test(h) && !BADGE.test(h) && !INFRA.test(h) && !/(^|\.)virustotal\.com$/.test(h); })
   )];
+}
+
+// Payload stored inside the repo: a zip committed as an ordinary file (`/raw/refs/heads/main/….zip`)
+// is neither a release asset nor an off-GitHub link, so no other flag sees it. The file alone is NOT a
+// signal — plenty of genuine projects commit datasets, templates or drivers. What separates the two is
+// how the README points at it; any one of these is enough:
+//   image-src  — a badge's image source is itself the archive (a bulk replace of every link in a copied README)
+//   mislabeled — the link text says "releases" or "issues" but the target is an archive
+//   dominant   — one file, linked at least twice, takes more than half of all README links
+// Measured on 489 READMEs: 0 of 120 popular repos flagged; 43 of 232 repos not used in the design, all
+// with the same look (copied project, random folder, names like Software-v3.6.zip).
+const ARCHIVE_EXT = /\.(?:zip|rar|7z|exe|msi|dmg|apk)(?:[?#].*)?$/i;
+const isInRepoArchive = (u) => ARCHIVE_EXT.test(u) && (
+  /^https?:\/\//i.test(u)
+    ? /^https?:\/\/(?:github\.com\/[^/]+\/[^/]+\/(?:raw|blob)|raw\.githubusercontent\.com)\//i.test(u)
+    : !/^[a-z][a-z0-9+.-]*:|^\/\/|(?:^|\/)releases\//i.test(u));
+export function inRepoArchive(readme) {
+  const pairs = linkPairs(readme);
+  const hits = pairs.filter(([, u]) => isInRepoArchive(u));
+  const images = [...readme.matchAll(/!\[[^\]]*\]\(\s*<?([^)\s>]+)|<img[^>]+src=["']([^"']+)["']/gi)].map((m) => m[1] ?? m[2]);
+  const img = images.find(isInRepoArchive);
+  if (img) return { why: "image-src", url: img };
+  // Image URLs and HTML tags are stripped first, so only words a reader sees count as the label
+  const label = (a) => a.replace(/\(\s*https?:[^)]*\)|<[^>]*>/g, " ").replace(/\s+/g, " ").trim();
+  const lie = hits.find(([a]) => /\breleases\b|github\s+(?:release|issues)/i.test(label(a)));
+  if (lie) return { why: "mislabeled", url: lie[1], label: label(lie[0]).slice(0, 40) };
+  const byUrl = new Map();
+  for (const [, u] of hits) byUrl.set(u, (byUrl.get(u) || 0) + 1);
+  for (const [url, count] of byUrl)
+    if (count >= 2 && count / pairs.length > 0.5) return { why: "dominant", url, count, total: pairs.length };
+  return null;
 }
 
 // Cross-account campaign: several cracked-software repos under different fresh accounts, each README
@@ -275,6 +310,13 @@ async function triage(ref) {
   if (archives.length && repo.size < 100)
     flag(2, "binary-over-source", `binary release assets (${brief(archives)}) while the code is only ${repo.size}KB`);
   else if (archives.length) flag(1, "binary-asset", `binary release assets: ${brief(archives)}`);
+
+  const arc = inRepoArchive(readme);
+  if (arc) {
+    const why = { "image-src": "a badge's image source is itself an archive", mislabeled: `the link «${arc.label}» leads to an archive`,
+      dominant: `${arc.count} of ${arc.total} README links lead to one file` }[arc.why];
+    flag(3, "in-repo-archive", `${why}: ${arc.url.replace(/^https:\/\/(?:github|raw\.githubusercontent)\.com\//, "")} — payload stored inside the repo; do not download it`);
+  }
 
   if (tinyCandidate(repo.size, readme.length)) {
     // One extra request, spent only on the few repos small enough to need it
@@ -483,7 +525,32 @@ function selftest() {
     if (ok) pass++;
     console.log(`${ok ? "✅" : "❌"} campaign: ${name}${ok ? "" : ` — expected=${expect} got=${got}`}`);
   }
-  const total = SELFTEST.length + COMMERCIAL_TEST.length + BAIT_TEST.length + REF_TEST.length + KEY_TEST.length + TINY_TEST.length + TOPIC_TEST.length + BURST.length + CAMP.length;
+  const RAW = "https://github.com/o/r/raw/refs/heads/main";
+  const other = (n) => Array.from({ length: n }, (_, i) => `[doc ${i}](https://example.test/${i})`).join(" ");
+  const ARCHIVE = [
+    ["two HTML buttons are the whole README, both to one zip",
+      `<a href="${RAW}/net/App-Free-v2.5-beta.5.zip" style="x">📥 Download Now - Free</a> <a href="${RAW}/net/App-Free-v2.5-beta.5.zip">🚀 Download</a>`, "dominant"],
+    ["3 of 5 links go to one zip", `[Get](${RAW}/a/T-v1.4.zip) [here](${RAW}/a/T-v1.4.zip) [now](${RAW}/a/T-v1.4.zip) ${other(2)}`, "dominant"],
+    ["relative link to one file dominates", "[Download](dist/setup.exe) [Get it](dist/setup.exe)", "dominant"],
+    ["\"GitHub issues\" link leads to a zip", `[GitHub issues](${RAW}/.idea/inspectionProfiles/app-1.4.zip) ${other(9)}`, "mislabeled"],
+    ["\"Visit the Releases Page\" leads to a zip", `[Visit the Releases Page](${RAW}/faucet/App-v3.zip) ${other(9)}`, "mislabeled"],
+    ["the badge image source is itself a zip", `[![Download App](${RAW}/uncustomable/App.zip)](${RAW}/uncustomable/App.zip) ${other(9)}`, "image-src"],
+    ["dataset linked twice among 7 links", `[data-v1.zip](${RAW}/data/data-v1.zip) [data-v1.zip](${RAW}/data/data-v1.zip) ${other(5)}`, null],
+    ["script bundle linked twice among exactly 4 links", `[zip](${RAW}/Scripts.zip) [here](${RAW}/Scripts.zip) ${other(2)}`, null],
+    ["one honest in-repo download link", `[Download for Windows V.1.1](${RAW}/app.zip)`, null],
+    ["\"64bits Release\" names a build, not the releases page", `[64bits Release](${RAW}/download/x64.zip) [32](${RAW}/download/x86.zip)`, null],
+    ["add-on list: many different files", Array.from({ length: 6 }, (_, i) => `[Download](${RAW}/p${i}.zip)`).join(" "), null],
+    ["real release asset (has its own flag)", "[Releases](https://github.com/o/r/releases/download/v1/a.zip) [Download](https://github.com/o/r/releases/download/v1/a.zip)", null],
+    ["release asset through a relative link", "[Releases](../../releases/download/v1/a.zip) [Download](../../releases/download/v1/a.zip)", null],
+    ["GitHub source snapshot /archive/", "[Download](https://github.com/o/r/archive/refs/heads/main.zip) [zip](https://github.com/o/r/archive/refs/heads/main.zip)", null],
+  ];
+  for (const [name, readme, expect] of ARCHIVE) {
+    const got = inRepoArchive(readme)?.why ?? null;
+    const ok = got === expect;
+    if (ok) pass++;
+    console.log(`${ok ? "✅" : "❌"} archive: ${name}${ok ? "" : ` — expected=${expect} got=${got}`}`);
+  }
+  const total = ARCHIVE.length + SELFTEST.length + COMMERCIAL_TEST.length + BAIT_TEST.length + REF_TEST.length + KEY_TEST.length + TINY_TEST.length + TOPIC_TEST.length + BURST.length + CAMP.length;
   console.log(`\n${pass}/${total} passed`);
   process.exitCode = pass === total ? 0 : 1;
 }
